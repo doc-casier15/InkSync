@@ -555,6 +555,12 @@ a { color: var(--accent); }
   background: var(--surface-2); border-radius: var(--r-md); border: 1px dashed var(--border-strong);
   margin: var(--sp-3) 0;
 }
+.sync-code-input {
+  width: 220px; max-width: 48vw; padding: 12px;
+  color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+  font: 700 18px var(--font-mono); letter-spacing: 0.12em; text-align: center;
+}
 .qr-wrap { display: grid; place-items: center; padding: var(--sp-4); background: #fff; border-radius: var(--r-md); width: fit-content; margin: 0 auto var(--sp-3); }
 .qr-wrap img, .qr-wrap canvas { display: block; }
 

@@ -34,6 +34,7 @@ const state = {
   tool: "pen",
   toolCfg: {},
   padMode: false,
+  syncTarget: null,
 };
 let ink = null;
 let settings = {};
@@ -504,6 +505,7 @@ async function loadPage(pageId) {
   await ink.loadPage(page, strokes);
   $$("#pageRail .thumb").forEach((t) => t.classList.toggle("active", t.dataset.page === pageId));
   updateZoomLabel();
+  sendSyncPageContext();
 }
 
 function cfgFor(tool) {
@@ -574,10 +576,12 @@ async function handleCommit(stroke, meta) {
   try {
     if (!stroke && meta?.model) {
       await store.replacePageStrokes(state.pageId, ink.strokes);
-      sync?.send({ t: "replace", pageId: state.pageId, strokes: ink.strokes });
+      if (sync?.role !== "phone" || state.syncTarget) {
+        sync?.send({ t: "replace", pageId: syncPageId(), strokes: ink.strokes.map(toRoomStroke) });
+      }
     } else {
       await store.addStroke(stroke);
-      sync?.send({ t: "stroke", stroke });
+      if (sync?.role !== "phone" || state.syncTarget) sync?.send({ t: "stroke", stroke: toRoomStroke(stroke) });
       touchNotebook();
     }
     setSaveStatus("saved");
@@ -588,7 +592,7 @@ async function handleErase(strokes) {
   const ids = strokes.map((s) => s.id);
   setSaveStatus("saving");
   await store.deleteStrokes(ids, state.pageId);
-  sync?.send({ t: "erase", pageId: state.pageId, ids });
+  if (sync?.role !== "phone" || state.syncTarget) sync?.send({ t: "erase", pageId: syncPageId(), ids });
   setSaveStatus("saved");
 }
 let lastPartial = 0;
@@ -596,7 +600,7 @@ function handleProgress(stroke) {
   const now = performance.now();
   if (now - lastPartial < 45) return;
   lastPartial = now;
-  sync?.send({ t: "partial", stroke });
+  if (sync?.role !== "phone" || state.syncTarget) sync?.send({ t: "partial", stroke: toRoomStroke(stroke) });
 }
 
 /* =============================== toolbar ================================= */
@@ -873,17 +877,23 @@ async function renderSettingsView(scroll) {
 /* ================================ sync UI ================================ */
 function renderConnectedView(scroll) {
   scroll.innerHTML = "";
+  const role = localStorage.getItem("inksync.role") || "desktop";
+  const room = localStorage.getItem("inksync.room") || genRoom();
+  const joinRoom = localStorage.getItem("inksync.joinRoom") || "";
+  localStorage.setItem("inksync.room", room);
   const wrap = el(`<div class="settings-wrap">
     <div class="set-group">
       <h3>Real-time handwriting sync</h3>
-      <p style="color:var(--text-2);margin-top:0">Pair two devices on the same Wi-Fi, or open a second tab. Write on the phone's writing pad and watch strokes appear on the laptop instantly.</p>
+      <p style="color:var(--text-2);margin-top:0">Open a page on both devices. The laptop hosts a room; enter its code on the phone to write on the same page.</p>
       <div class="set-row"><div class="lbl"><div class="t">This device</div><div class="d">Name shown on other devices</div></div>
         <input id="devName" value="${esc(deviceName)}" style="width:180px;padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2)"></div>
       <div class="set-row"><div class="lbl"><div class="t">Role</div><div class="d">Host shows a code; writer joins it</div></div>
         <div class="seg" id="roleSeg"><button data-r="desktop" class="active">Host (laptop)</button><button data-r="phone">Writer (phone)</button></div></div>
-      <div class="set-row"><div class="lbl"><div class="t">Relay URL</div><div class="d">Leave default when served by <code>server/server.js</code></div></div>
+      <div class="set-row" id="hostRoomRow"><div class="lbl"><div class="t">Room code</div><div class="d">Share this code with the writer</div></div><div class="sync-code" id="roomCode">——</div></div>
+      <div class="set-row hidden" id="writerRoomRow"><div class="lbl"><div class="t">Join code</div><div class="d">Enter the code shown on the laptop</div></div>
+        <input id="joinCode" class="sync-code-input" value="" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ROOM CODE"></div>
+      <div class="set-row"><div class="lbl"><div class="t">Relay URL</div><div class="d">Use the default for this site</div></div>
         <input id="wsUrl" value="${esc(wsUrlDefault())}" style="width:230px;padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2)"></div>
-      <div class="sync-code" id="roomCode">——</div>
       <div style="display:flex;gap:8px;justify-content:center">
         <button class="btn" id="genRoom">${icon("refresh", 15)}New code</button>
         <button class="btn" id="copyRoom">${icon("copy", 15)}Copy</button>
@@ -901,34 +911,90 @@ function renderConnectedView(scroll) {
   </div>`);
   scroll.append(wrap);
 
-  const role = localStorage.getItem("inksync.role") || "desktop";
-  const room = localStorage.getItem("inksync.room") || genRoom();
   wrap.querySelector("#roomCode").textContent = room;
+  wrap.querySelector("#joinCode").value = joinRoom;
   $$("#roleSeg button", wrap).forEach((b) => b.classList.toggle("active", b.dataset.r === role));
 
-  wrap.querySelector("#roleSeg").onclick = (e) => { const b = e.target.closest("[data-r]"); if (!b) return; $$("#roleSeg button", wrap).forEach((n) => n.classList.toggle("active", n === b)); localStorage.setItem("inksync.role", b.dataset.r); };
+  const setRole = (nextRole) => {
+    const isWriter = nextRole === "phone";
+    wrap.querySelector("#hostRoomRow").classList.toggle("hidden", isWriter);
+    wrap.querySelector("#writerRoomRow").classList.toggle("hidden", !isWriter);
+    wrap.querySelector("#genRoom").classList.toggle("hidden", isWriter);
+    wrap.querySelector("#copyRoom").classList.toggle("hidden", isWriter);
+    wrap.querySelector("#connBtn").innerHTML = `${icon("link", 15)}${isWriter ? "Join room" : "Connect"}`;
+  };
+  setRole(role);
+  wrap.querySelector("#roleSeg").onclick = (e) => {
+    const b = e.target.closest("[data-r]");
+    if (!b) return;
+    $$("#roleSeg button", wrap).forEach((n) => n.classList.toggle("active", n === b));
+    localStorage.setItem("inksync.role", b.dataset.r);
+    setRole(b.dataset.r);
+  };
   wrap.querySelector("#devName").onchange = (e) => { deviceName = e.target.value || deviceName; localStorage.setItem("inksync.device", deviceName); };
   wrap.querySelector("#genRoom").onclick = () => { const r = genRoom(); wrap.querySelector("#roomCode").textContent = r; localStorage.setItem("inksync.room", r); };
   wrap.querySelector("#copyRoom").onclick = () => { navigator.clipboard?.writeText(wrap.querySelector("#roomCode").textContent); toast("Room code copied"); };
+  wrap.querySelector("#joinCode").oninput = (e) => {
+    const input = e.target;
+    input.value = input.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+    localStorage.setItem("inksync.joinRoom", input.value);
+  };
   wrap.querySelector("#connBtn").onclick = () => {
     const r = wrap.querySelector("#roleSeg button.active").dataset.r;
-    const code = wrap.querySelector("#roomCode").textContent;
+    const code = (r === "phone" ? wrap.querySelector("#joinCode").value : wrap.querySelector("#roomCode").textContent).trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,12}$/.test(code)) { toast("Enter a valid room code", "info"); return; }
+    if (!state.pageId) { toast("Open a notebook page before connecting", "info"); return; }
     const url = wrap.querySelector("#wsUrl").value.trim();
-    localStorage.setItem("inksync.room", code); localStorage.setItem("inksync.role", r);
+    localStorage.setItem(r === "phone" ? "inksync.joinRoom" : "inksync.room", code);
+    localStorage.setItem("inksync.role", r);
+    if (r === "phone") state.syncTarget = null;
     connectSync({ room: code, role: r, wsUrl: url });
   };
-  wrap.querySelector("#disconnBtn").onclick = () => { sync.disconnect(); updateSyncUI("offline"); $("#connPill").classList.add("hidden"); toast("Disconnected"); };
+  wrap.querySelector("#disconnBtn").onclick = () => { sync.disconnect(); state.syncTarget = null; updateSyncUI("offline"); $("#connPill").classList.add("hidden"); toast("Disconnected"); };
 }
 
 function genRoom() { return Math.random().toString(36).slice(2, 8).toUpperCase(); }
 function wsUrlDefault() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${location.host}/ws`;
+  return `${proto}//${location.host}${location.protocol === "https:" ? "/api/ws" : "/ws"}`;
 }
 function connectSync({ room, role, wsUrl }) {
   sync.connect({ room, role, deviceName, wsUrl: wsUrl || null });
+  if (role === "desktop") sendSyncPageContext();
   updateSyncUI("connecting");
   toast("Connecting to room " + room);
+}
+function syncPageId() {
+  return sync?.role === "phone" && state.syncTarget ? state.syncTarget.pageId : state.pageId;
+}
+function toRoomStroke(stroke) {
+  const target = sync?.role === "phone" ? state.syncTarget : null;
+  const page = ink?.page;
+  if (!target || !page) return stroke;
+  const sx = target.width / page.width, sy = target.height / page.height;
+  return {
+    ...stroke,
+    pageId: target.pageId,
+    width: (stroke.width || 1) * sx,
+    points: stroke.points?.map((point) => ({ ...point, x: point.x * sx, y: point.y * sy })) || [],
+  };
+}
+function fromRoomStroke(stroke) {
+  if (!stroke || !ink?.page) return null;
+  if (sync?.role !== "phone") return stroke.pageId === state.pageId ? stroke : null;
+  const target = state.syncTarget;
+  if (!target || stroke.pageId !== target.pageId) return null;
+  const sx = ink.page.width / target.width, sy = ink.page.height / target.height;
+  return {
+    ...stroke,
+    pageId: state.pageId,
+    width: (stroke.width || 1) * sx,
+    points: stroke.points?.map((point) => ({ ...point, x: point.x * sx, y: point.y * sy })) || [],
+  };
+}
+function sendSyncPageContext() {
+  if (sync?.role !== "desktop" || !sync.room || !state.pageId || !ink?.page) return;
+  sync.send({ t: "page-context", pageId: state.pageId, width: ink.page.width, height: ink.page.height });
 }
 function updateSyncUI(status) {
   const text = { offline: "Not connected", connecting: "Connecting…", connected: "Connected", error: "Connection error" }[status] || "Not connected";
@@ -940,26 +1006,59 @@ function updateSyncUI(status) {
   $("#connBtn")?.toggleAttribute("disabled", status === "connected");
 }
 function onSyncEvent(evt) {
-  if (evt.type === "status") { updateSyncUI(evt.status); return; }
+  if (evt.type === "status") {
+    if (sync?.role === "phone" && ["offline", "error"].includes(evt.status)) state.syncTarget = null;
+    updateSyncUI(evt.status);
+    return;
+  }
   if (evt.type === "message") handleRemote(evt.msg);
 }
 function handleRemote(msg) {
   if (!msg || msg.from === sync.id) return;
   switch (msg.t) {
-    case "stroke":
-      if (msg.stroke.pageId === state.pageId) { ink?.addRemoteStroke(msg.stroke); ink?.clearRemotePartial(); store.addStroke(msg.stroke); setSaveStatus("saved"); }
+    case "page-context":
+      if (sync.role === "phone" && msg.pageId && Number(msg.width) > 0 && Number(msg.height) > 0) {
+        state.syncTarget = { pageId: msg.pageId, width: Number(msg.width), height: Number(msg.height) };
+        toast("Laptop page connected", "pen");
+      }
       break;
-    case "erase":
-      if (msg.pageId === state.pageId) { ink?.removeRemoteStrokes(msg.ids); store.deleteStrokes(msg.ids, msg.pageId); }
+    case "request-context":
+      sendSyncPageContext();
       break;
-    case "replace":
-      if (msg.pageId === state.pageId) { ink?.setStrokes(msg.strokes); store.replacePageStrokes(msg.pageId, msg.strokes); }
+    case "stroke": {
+      const stroke = fromRoomStroke(msg.stroke);
+      if (stroke) { ink?.addRemoteStroke(stroke); ink?.clearRemotePartial(); store.addStroke(stroke); setSaveStatus("saved"); }
       break;
-    case "partial":
-      if (msg.stroke?.pageId === state.pageId) ink?.setRemotePartial(msg.stroke);
+    }
+    case "erase": {
+      const sourcePageId = sync.role === "phone" ? state.syncTarget?.pageId : state.pageId;
+      if (msg.pageId === sourcePageId && state.pageId) {
+        ink?.removeRemoteStrokes(msg.ids);
+        store.deleteStrokes(msg.ids, state.pageId);
+      }
       break;
+    }
+    case "replace": {
+      const sourcePageId = sync.role === "phone" ? state.syncTarget?.pageId : state.pageId;
+      if (msg.pageId === sourcePageId && state.pageId) {
+        const strokes = (msg.strokes || []).map(fromRoomStroke).filter(Boolean);
+        ink?.setStrokes(strokes);
+        store.replacePageStrokes(state.pageId, strokes);
+      }
+      break;
+    }
+    case "partial": {
+      const stroke = fromRoomStroke(msg.stroke);
+      if (stroke) ink?.setRemotePartial(stroke);
+      break;
+    }
     case "presence": {
-      const p = $("#peerText"); if (p) p.textContent = Math.max(1, (msg.count || 1));
+      const count = Math.max(1, msg.count || 1);
+      const p = $("#peerText"); if (p) p.textContent = count;
+      if (sync.role === "phone") {
+        if (count <= 1) state.syncTarget = null;
+        else sync.send({ t: "request-context" });
+      }
       break;
     }
   }
