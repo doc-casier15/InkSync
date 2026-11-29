@@ -33,6 +33,11 @@ export class InkCanvas {
     // committed raster (background + finished strokes)
     this.committed = document.createElement("canvas");
     this.cctx = this.committed.getContext("2d");
+    this.liveCanvas = document.createElement("canvas");
+    this.liveCanvas.className = "ink-live-layer";
+    this.liveCtx = this.liveCanvas.getContext("2d");
+    this.wrap.append(this.liveCanvas);
+    this.baseDirty = true;
 
     this.current = null;            // in-progress stroke
     this.remotePartial = null;      // in-progress stroke streamed from a peer
@@ -48,6 +53,7 @@ export class InkCanvas {
     this.onErase = opts.onErase || (() => {});
     this.onProgress = opts.onProgress || (() => {});   // live partial stroke for sync
     this.onHistory = opts.onHistory || (() => {});
+    this.onText = opts.onText || (() => {});
 
     this._pointers = new Map();
     this._pinch = null;
@@ -102,8 +108,11 @@ export class InkCanvas {
     this.ss = clamp(this.dpr * this.zoom, 1, 3);
     this.canvas.width = Math.round(width * this.ss);
     this.canvas.height = Math.round(height * this.ss);
+    this.liveCanvas.width = this.canvas.width;
+    this.liveCanvas.height = this.canvas.height;
     this.canvas.style.width = Math.round(width * this.zoom) + "px";
     this.canvas.style.height = Math.round(height * this.zoom) + "px";
+    this.baseDirty = true;
     this.committed.width = this.canvas.width;
     this.committed.height = this.canvas.height;
     this.ctx.setTransform(this.ss, 0, 0, this.ss, 0, 0);
@@ -158,6 +167,7 @@ export class InkCanvas {
 
     // strokes
     for (const s of this.strokes) this._drawStroke(c, s);
+    this.baseDirty = true;
   }
 
   _drawTemplate(c, page) {
@@ -192,6 +202,21 @@ export class InkCanvas {
   }
 
   _drawStroke(c, s, alphaMul = 1) {
+    if (s.tool === "text") {
+      const size = Math.max(8, s.fontSize || 24);
+      const maxWidth = Math.max(0, (this.page?.width || size) - (s.x || 0));
+      if (!s.text || !maxWidth) return;
+      c.save();
+      c.globalAlpha = clamp((s.opacity ?? 1) * alphaMul, 0, 1);
+      c.fillStyle = s.color || this.cfg.color;
+      c.font = `${size}px ${s.fontFamily || "Arial, sans-serif"}`;
+      c.textBaseline = "top";
+      String(s.text).split(/\r?\n/).forEach((line, i) => {
+        c.fillText(line, s.x || 0, (s.y || 0) + i * size * 1.3, maxWidth);
+      });
+      c.restore();
+      return;
+    }
     const pts = s.points;
     if (!pts || pts.length === 0) return;
     c.save();
@@ -240,12 +265,17 @@ export class InkCanvas {
 
   _render() {
     if (!this.page) return;
-    const ctx = this.ctx;
-    ctx.setTransform(this.ss, 0, 0, this.ss, 0, 0);
-    ctx.clearRect(0, 0, this.page.width, this.page.height);
-    ctx.drawImage(this.committed, 0, 0, this.page.width, this.page.height);
-    if (this.remotePartial) this._drawStroke(ctx, this.remotePartial);
-    if (this.current) this._drawStroke(ctx, this.current);
+    if (this.baseDirty) {
+      this.ctx.setTransform(this.ss, 0, 0, this.ss, 0, 0);
+      this.ctx.clearRect(0, 0, this.page.width, this.page.height);
+      this.ctx.drawImage(this.committed, 0, 0, this.page.width, this.page.height);
+      this.baseDirty = false;
+    }
+    const live = this.liveCtx;
+    live.setTransform(this.ss, 0, 0, this.ss, 0, 0);
+    live.clearRect(0, 0, this.page.width, this.page.height);
+    if (this.remotePartial) this._drawStroke(live, this.remotePartial);
+    if (this.current) this._drawStroke(live, this.current);
   }
 
   /* ------------------------- remote / bulk updates ------------------------ */
@@ -291,6 +321,11 @@ export class InkCanvas {
     if (this.tool === "pan") { this._panStart = { x: e.clientX, y: e.clientY, sl: this.stage.scrollLeft, st: this.stage.scrollTop }; return; }
 
     const pos = this._pos(e);
+    if (this.tool === "text") {
+      this.onText(pos);
+      this._pointers.delete(e.pointerId);
+      return;
+    }
     if (this.tool === "eraser") { this._erasing = true; this._eraseAt(pos); return; }
 
     this.current = {
@@ -323,10 +358,17 @@ export class InkCanvas {
     if (this._erasing) { this._eraseAt(this._pos(e)); return; }
     if (!this.current) return;
 
-    const pos = this._pos(e);
-    const last = this.current.points[this.current.points.length - 1];
-    if (Math.hypot(pos.x - last.x, pos.y - last.y) < 0.6) return; // dedupe tiny moves
-    this.current.points.push(pos);
+    const coalesced = e.getCoalescedEvents?.();
+    const samples = coalesced?.length ? coalesced : [e];
+    let changed = false;
+    for (const sample of samples) {
+      const pos = this._pos(sample);
+      const last = this.current.points[this.current.points.length - 1];
+      if (Math.hypot(pos.x - last.x, pos.y - last.y) < 0.35) continue;
+      this.current.points.push(pos);
+      changed = true;
+    }
+    if (!changed) return;
     this.onProgress(this.current);
     this._request();
   }
@@ -346,6 +388,7 @@ export class InkCanvas {
     this.history.push({ op: "add", stroke });
     this.redoStack.length = 0;
     this._drawStroke(this.cctx, stroke);   // bake incrementally
+    this.baseDirty = true;
     this._request();
     this.onHistory(this.canUndo(), this.canRedo());
     this.onCommit(stroke);
@@ -368,6 +411,16 @@ export class InkCanvas {
   }
 
   _strokeNear(s, pos, r) {
+    if (s.tool === "text") {
+      const size = Math.max(8, s.fontSize || 24);
+      const lines = String(s.text || "").split(/\r?\n/);
+      this.ctx.save();
+      this.ctx.font = `${size}px ${s.fontFamily || "Arial, sans-serif"}`;
+      const width = Math.max(1, ...lines.map((line) => this.ctx.measureText(line).width || line.length * size * 0.6));
+      this.ctx.restore();
+      return pos.x >= s.x - r && pos.x <= s.x + width + r
+        && pos.y >= s.y - r && pos.y <= s.y + lines.length * size * 1.3 + r;
+    }
     const pts = s.points;
     const rr = r + (s.width || 1) / 2;
     for (let i = 0; i < pts.length; i++) {
@@ -438,8 +491,18 @@ export class InkCanvas {
     if (this.strokes.some((s) => s.id === stroke.id)) return false; // duplicate prevention
     this.strokes.push(stroke);
     this._drawStroke(this.cctx, stroke);
+    this.baseDirty = true;
     this._request();
     return true;
+  }
+  addText(stroke) {
+    this.strokes.push(stroke);
+    this.history.push({ op: "add", stroke });
+    this.redoStack.length = 0;
+    this._bake();
+    this._request();
+    this.onHistory(this.canUndo(), this.canRedo());
+    this.onCommit(stroke);
   }
   removeRemoteStrokes(ids) {
     const set = new Set(ids);

@@ -417,6 +417,7 @@ a { color: var(--accent); }
   flex: none;
 }
 #canvas { display: block; touch-action: none; border-radius: 3px; cursor: crosshair; }
+.ink-live-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #canvas.tool-pan { cursor: grab; }
 #canvas.tool-eraser { cursor: cell; }
 
@@ -520,7 +521,15 @@ a { color: var(--accent); }
   width: 100%; padding: 9px 11px; border-radius: var(--r-sm);
   border: 1px solid var(--border); background: var(--surface-2); outline: none;
 }
+.modal textarea {
+  width: 100%; min-height: 110px; resize: vertical; padding: 9px 11px;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--surface-2); outline: none;
+}
+.modal input[type="range"] { padding: 0; accent-color: var(--accent); }
+.modal input[type="color"] { width: 48px; height: 36px; padding: 2px; }
 .modal input:focus, .modal select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.modal textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .modal-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); margin-top: var(--sp-5); }
 
 .template-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-2); }
@@ -606,6 +615,37 @@ a { color: var(--accent); }
   .scroll { padding: var(--sp-4) var(--sp-4) var(--sp-6); }
   .grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: var(--sp-3); }
   .toolbar-w { width: 52px; }
+
+  body.pad-mode #main { min-height: 0; }
+  body.pad-mode .ws-top {
+    height: 42px; padding: 0 10px; gap: 6px; justify-content: flex-end;
+    padding-top: env(safe-area-inset-top);
+  }
+  body.pad-mode #wsBack,
+  body.pad-mode #wsTitle,
+  body.pad-mode #savePill,
+  body.pad-mode #wsMore { display: none; }
+  body.pad-mode #connPill { margin-right: auto; }
+  body.pad-mode .ws-body { flex-direction: column; min-height: 0; }
+  body.pad-mode #stage {
+    order: 1; width: 100%; flex: 1; min-height: 0;
+    padding: 4px; overflow: auto; overscroll-behavior: contain;
+  }
+  body.pad-mode #toolbar {
+    order: 2; width: 100%; height: calc(62px + env(safe-area-inset-bottom));
+    flex: 0 0 auto; flex-direction: row; justify-content: flex-start;
+    gap: 2px; overflow-x: auto; overflow-y: hidden;
+    padding: 5px 8px calc(5px + env(safe-area-inset-bottom));
+    border-left: 0; border-top: 1px solid var(--border);
+    touch-action: pan-x; scrollbar-width: none;
+  }
+  body.pad-mode #toolbar::-webkit-scrollbar { display: none; }
+  body.pad-mode .tool-btn { width: 46px; height: 46px; flex: 0 0 46px; }
+  body.pad-mode .color-swatch { width: 32px; height: 32px; flex: 0 0 32px; }
+  body.pad-mode .tool-sep { width: 1px; height: 30px; flex: 0 0 1px; margin: 0 5px; }
+  body.pad-mode .zoom-ctl { bottom: 6px; padding: 2px; }
+  body.pad-mode .zoom-ctl .btn { width: 30px; height: 30px; }
+  body.pad-mode .zoom-ctl .val { min-width: 38px; }
 }
 
 /* writing-pad (distraction-free) mode: hide everything but canvas + slim toolbar */

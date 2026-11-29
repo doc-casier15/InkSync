@@ -6,7 +6,7 @@
  *   - Cross-origin / non-GET: pass through.
  * Note data (notebooks, strokes) lives in IndexedDB, not here.
  */
-const VERSION = "inksync-v2";
+const VERSION = "inksync-v4";
 const SHELL = [
   "./",
   "./index.html",

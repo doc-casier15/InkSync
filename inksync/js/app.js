@@ -442,9 +442,16 @@ function toast(msg, iconName = "check") {
 /* ============================ workspace / canvas ========================== */
 function wireWorkspace() {
   $("#wsBack").innerHTML = icon("back", 18);
-  $("#wsBack").onclick = () => { setView("home"); };
+  $("#wsBack").onclick = () => { if (state.padMode) setPadMode(false, false); setView("home"); };
   $("#padModeBtn").innerHTML = icon("fit", 18);
   $("#padModeBtn").onclick = togglePadMode;
+  $("#padModeBtn").title = "Writing-pad mode";
+  if ("ResizeObserver" in window) {
+    const observer = new ResizeObserver(debounce(() => {
+      if (state.view === "workspace" && ink?.page) fitPage();
+    }, 100));
+    observer.observe($("#stage"));
+  }
   $("#wsMore").innerHTML = icon("more", 18);
   $("#wsMore").onclick = (e) => openWorkspaceMenu(e.currentTarget);
   $("#zoomIn").innerHTML = icon("plus", 16);
@@ -458,9 +465,14 @@ function wireWorkspace() {
 function updateZoomLabel() { $("#zoomVal").textContent = Math.round((ink?.getZoom() || 1) * 100) + "%"; }
 function fitPage() { ink.fit(); updateZoomLabel(); }
 function togglePadMode() {
-  state.padMode = !state.padMode;
+  setPadMode(!state.padMode);
+}
+function setPadMode(enabled, notify = true) {
+  state.padMode = enabled;
   document.body.classList.toggle("pad-mode", state.padMode);
-  toast(state.padMode ? "Writing-pad mode — distraction free" : "Full workspace restored", "pen");
+  $("#padModeBtn").title = state.padMode ? "Exit writing-pad mode" : "Writing-pad mode";
+  $("#padModeBtn").setAttribute("aria-pressed", String(state.padMode));
+  if (notify) toast(state.padMode ? "Writing-pad mode — distraction free" : "Full workspace restored", "pen");
   setTimeout(() => { if (ink.page) fitPage(); }, 60);
 }
 
@@ -470,6 +482,7 @@ function ensureInk() {
     onCommit: handleCommit,
     onErase: handleErase,
     onProgress: handleProgress,
+    onText: (pos) => openTextEditor(pos),
     onHistory: (u, r) => { $("#toolbar").querySelector('[data-tool="undo"]')?.toggleAttribute("disabled", !u); $("#toolbar").querySelector('[data-tool="redo"]')?.toggleAttribute("disabled", !r); },
   });
   ink.onZoom = updateZoomLabel;
@@ -485,6 +498,7 @@ async function openNotebook(id) {
   if (!state.pages.length) { await store.createPage(id); state.pages = await store.listPages(id); }
   $("#wsTitle").value = nb.name;
   setView("workspace");
+  if (window.matchMedia("(max-width: 560px)").matches) setPadMode(true, false);
   ensureInk();
   ink.setTheme(state.theme);
   await loadPage(state.pages[0].id);
@@ -509,7 +523,9 @@ async function loadPage(pageId) {
 }
 
 function cfgFor(tool) {
-  const c = state.toolCfg[tool] || state.toolCfg.pen || { color: "#16181d", width: 2.4, opacity: 1 };
+  const base = state.toolCfg.pen || { color: "#16181d", width: 2.4, opacity: 1 };
+  if (tool === "text") state.toolCfg.text ||= { ...base, fontSize: 28 };
+  const c = state.toolCfg[tool] || base;
   return c;
 }
 function currentCfg() { return state.toolCfg[state.tool] || state.toolCfg.pen; }
@@ -572,6 +588,7 @@ const touchNotebook = debounce(() => { if (state.notebookId) store.updateNoteboo
 
 async function handleCommit(stroke, meta) {
   if (!state.pageId) return;
+  if (stroke) { partialCursorId = null; partialCursor = 0; }
   setSaveStatus("saving");
   try {
     if (!stroke && meta?.model) {
@@ -596,11 +613,20 @@ async function handleErase(strokes) {
   setSaveStatus("saved");
 }
 let lastPartial = 0;
+let partialCursorId = null;
+let partialCursor = 0;
+let remotePartial = null;
 function handleProgress(stroke) {
   const now = performance.now();
   if (now - lastPartial < 45) return;
   lastPartial = now;
-  if (sync?.role !== "phone" || state.syncTarget) sync?.send({ t: "partial", stroke: toRoomStroke(stroke) });
+  if (sync?.role === "phone" && !state.syncTarget) return;
+  if (partialCursorId !== stroke.id) { partialCursorId = stroke.id; partialCursor = 0; }
+  const offset = partialCursor;
+  const points = stroke.points.slice(offset);
+  if (!points.length) return;
+  partialCursor = stroke.points.length;
+  sync?.send({ t: "partial", offset, stroke: toRoomStroke({ ...stroke, points }) });
 }
 
 /* =============================== toolbar ================================= */
@@ -609,6 +635,7 @@ const TOOLS = [
   { id: "pencil", icon: "pencil", label: "Pencil" },
   { id: "brush", icon: "brush", label: "Brush" },
   { id: "highlighter", icon: "highlighter", label: "Highlighter" },
+  { id: "text", icon: "text", label: "Add text" },
   { id: "eraser", icon: "eraser", label: "Eraser" },
   { id: "pan", icon: "move", label: "Pan / move" },
 ];
@@ -658,17 +685,30 @@ function updateColorSwatch() {
 }
 function openSizePop(anchor) {
   const cfg = currentCfg();
-  const sizes = [1.5, 3, 6, 12, 20];
-  const pop = el(`<div class="pop"><h4>Stroke width</h4>
+  const isText = state.tool === "text";
+  const value = isText ? (cfg.fontSize || 28) : cfg.width;
+  const sizes = isText ? [14, 18, 24, 32, 44] : [1, 2, 3.5, 6, 10];
+  const pop = el(`<div class="pop"><h4>${isText ? "Text size" : "Pen width"}</h4>
     <div style="display:flex;gap:6px;justify-content:space-between;margin-bottom:12px" id="sizeRow">
-      ${sizes.map((s, i) => `<button class="size-dot ${Math.abs(cfg.width - s) < 0.6 ? "active" : ""}" data-s="${s}"><span style="width:${clamp(s, 3, 20)}px;height:${clamp(s, 3, 20)}px"></span></button>`).join("")}
+      ${sizes.map((s) => `<button class="size-dot ${Math.abs(value - s) < 0.6 ? "active" : ""}" data-s="${s}" title="${s}"><span style="width:${clamp(s, 3, 20)}px;height:${clamp(s, 3, 20)}px"></span></button>`).join("")}
     </div>
+    <input type="range" min="${isText ? 10 : 0.5}" max="${isText ? 72 : 16}" step="${isText ? 1 : 0.5}" value="${value}" id="widthRange">
+    <div style="text-align:right;font-size:12px;color:var(--text-3);margin:2px 0 12px" id="widthVal">${value}${isText ? " px" : " px"}</div>
     <h4>Opacity</h4>
     <input type="range" min="0.1" max="1" step="0.05" value="${cfg.opacity}" id="opRange">
     <div style="text-align:right;font-size:12px;color:var(--text-3);margin-top:2px" id="opVal">${Math.round(cfg.opacity * 100)}%</div>
   </div>`);
   const close = popover(anchor, pop);
-  pop.querySelector("#sizeRow").onclick = (e) => { const b = e.target.closest("[data-s]"); if (!b) return; cfg.width = +b.dataset.s; ink.setConfig({ width: cfg.width }); $$(".size-dot", pop).forEach((n) => n.classList.toggle("active", n === b)); persistDefault(); };
+  const setSize = (size) => {
+    if (isText) cfg.fontSize = size;
+    else { cfg.width = size; ink.setConfig({ width: size }); }
+    pop.querySelector("#widthRange").value = size;
+    pop.querySelector("#widthVal").textContent = `${size} px`;
+    $$(".size-dot", pop).forEach((n) => n.classList.toggle("active", +n.dataset.s === size));
+    persistDefault();
+  };
+  pop.querySelector("#sizeRow").onclick = (e) => { const b = e.target.closest("[data-s]"); if (b) setSize(+b.dataset.s); };
+  pop.querySelector("#widthRange").oninput = (e) => setSize(+e.target.value);
   const r = pop.querySelector("#opRange");
   r.oninput = () => { cfg.opacity = +r.value; pop.querySelector("#opVal").textContent = Math.round(r.value * 100) + "%"; ink.setConfig({ opacity: cfg.opacity }); persistDefault(); };
 }
@@ -682,6 +722,35 @@ function openColorPop(anchor) {
   popover(anchor, pop);
   pop.onclick = (e) => { const b = e.target.closest("[data-c]"); if (!b) return; cfg.color = b.dataset.c; ink.setConfig({ color: cfg.color }); updateColorSwatch(); persistDefault(); $$(".grid-swatches button", pop).forEach((n) => n.classList.toggle("active", n === b)); };
   pop.querySelector("#customC").oninput = (e) => { cfg.color = e.target.value; ink.setConfig({ color: cfg.color }); updateColorSwatch(); persistDefault(); };
+}
+function openTextEditor(pos) {
+  const cfg = cfgFor("text");
+  const size = clamp(cfg.fontSize || 28, 10, 72);
+  const d = el(`<div><h3>Add text</h3>
+    <div class="field"><label for="textValue">Text</label><textarea id="textValue" rows="4" placeholder="Type on your page…" autofocus></textarea></div>
+    <div class="field"><label for="textSize">Size <span id="textSizeVal">${size}px</span></label><input id="textSize" type="range" min="10" max="72" step="1" value="${size}"></div>
+    <div class="field"><label for="textColor">Color</label><input id="textColor" type="color" value="${cfg.color}"></div>
+    <div class="modal-actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary" data-ok>Insert text</button></div></div>`);
+  const modal = openModal(d);
+  const range = d.querySelector("#textSize");
+  range.oninput = () => { cfg.fontSize = +range.value; d.querySelector("#textSizeVal").textContent = `${range.value}px`; };
+  d.querySelector("#textColor").oninput = (e) => { cfg.color = e.target.value; };
+  d.querySelector("[data-cancel]").onclick = modal.close;
+  d.querySelector("[data-ok]").onclick = () => {
+    const text = d.querySelector("#textValue").value.trim();
+    if (!text) { toast("Type something first", "info"); return; }
+    cfg.fontSize = +range.value;
+    state.toolCfg.text = cfg;
+    ink.addText({
+      id: store.uid(), pageId: state.pageId, tool: "text",
+      text, x: pos.x, y: pos.y, fontSize: cfg.fontSize,
+      fontFamily: "Arial, sans-serif", color: cfg.color,
+      width: cfg.fontSize, opacity: cfg.opacity, points: [], ts: Date.now(),
+    });
+    persistDefault();
+    updateColorSwatch();
+    modal.close();
+  };
 }
 function persistDefault() {
   settings.defaults = { ...(settings.defaults || {}), ...state.toolCfg, tool: state.tool };
@@ -976,6 +1045,7 @@ function toRoomStroke(stroke) {
     ...stroke,
     pageId: target.pageId,
     width: (stroke.width || 1) * sx,
+    ...(stroke.fontSize ? { fontSize: stroke.fontSize * sx } : {}),
     points: stroke.points?.map((point) => ({ ...point, x: point.x * sx, y: point.y * sy })) || [],
   };
 }
@@ -989,6 +1059,7 @@ function fromRoomStroke(stroke) {
     ...stroke,
     pageId: state.pageId,
     width: (stroke.width || 1) * sx,
+    ...(stroke.fontSize ? { fontSize: stroke.fontSize * sx } : {}),
     points: stroke.points?.map((point) => ({ ...point, x: point.x * sx, y: point.y * sy })) || [],
   };
 }
@@ -1027,7 +1098,10 @@ function handleRemote(msg) {
       break;
     case "stroke": {
       const stroke = fromRoomStroke(msg.stroke);
-      if (stroke) { ink?.addRemoteStroke(stroke); ink?.clearRemotePartial(); store.addStroke(stroke); setSaveStatus("saved"); }
+      if (stroke) {
+        if (remotePartial?.id === stroke.id) remotePartial = null;
+        ink?.addRemoteStroke(stroke); ink?.clearRemotePartial(); store.addStroke(stroke); setSaveStatus("saved");
+      }
       break;
     }
     case "erase": {
@@ -1049,7 +1123,16 @@ function handleRemote(msg) {
     }
     case "partial": {
       const stroke = fromRoomStroke(msg.stroke);
-      if (stroke) ink?.setRemotePartial(stroke);
+      if (stroke) {
+        const offset = Math.max(0, Number(msg.offset) || 0);
+        if (!remotePartial || remotePartial.id !== stroke.id || offset === 0) {
+          remotePartial = { ...stroke, points: [] };
+        }
+        if (offset <= remotePartial.points.length) remotePartial.points.length = offset;
+        remotePartial.points.push(...stroke.points);
+        remotePartial = { ...stroke, points: remotePartial.points };
+        ink?.setRemotePartial(remotePartial);
+      }
       break;
     }
     case "presence": {
@@ -1081,7 +1164,7 @@ function wireShortcuts() {
     else if (e.key === "0") fitPage();
     else if (e.key === "+" || e.key === "=") { ink.setZoom(ink.getZoom() * 1.2); updateZoomLabel(); }
     else if (e.key === "-") { ink.setZoom(ink.getZoom() / 1.2); updateZoomLabel(); }
-    else if (["1", "2", "3", "4", "5", "6"].includes(e.key)) selectTool(TOOLS[+e.key - 1].id);
+    else if (["1", "2", "3", "4", "5", "6", "7"].includes(e.key)) selectTool(TOOLS[+e.key - 1].id);
     else if (e.key === "PageDown") loadNextPage(1);
     else if (e.key === "PageUp") loadNextPage(-1);
   });
